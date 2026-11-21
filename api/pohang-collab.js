@@ -7,7 +7,7 @@ import { pending, respond } from "../lib/pohang-responder.js";
 const cookieName = "__Host-pohang-member";
 const actions = new Set(["state", "messages", "proposals", "approve", "reject", "restore"]);
 const oldPath = "collab-preview/pohang-yeongdeok-2026-11-v1.json";
-const roomPath = "collab-preview/pohang-yeongdeok-2026-11-v2.json";
+const sharedRoomPath = "collab-preview/pohang-yeongdeok-2026-11-v2.json";
 
 function equal(a, b) {
   const x = Buffer.from(a), y = Buffer.from(b);
@@ -63,8 +63,10 @@ export function handlerFor(store, config) {
         const since = Number(url.searchParams.get("since") ?? 0);
         if (!Number.isSafeInteger(since) || since < 0) throw new Rejected(400, "메시지 번호를 확인해 주세요.");
         const { value } = await store.read();
-        if (config.wake && pending(value)) config.wake();
-        return json(view(value, sender, since), 200, cookie);
+        if (config.wake && (config.shouldWake ?? pending)(value)) config.wake();
+        const state = view(value, sender, since);
+        if (config.workStatus) state.work = config.workStatus(value);
+        return json(state, 200, cookie);
       }
       if (sender !== "ai" && !config.origins.includes(request.headers.get("origin"))) {
         throw new Rejected(403, "계획서 안에서 다시 시도해 주세요.");
@@ -94,7 +96,8 @@ export function handlerFor(store, config) {
   };
 }
 
-export function roomStore({ get, head, put, BlobNotFoundError, BlobPreconditionFailedError }) {
+export function roomStore({ get, head, put, BlobNotFoundError, BlobPreconditionFailedError }, work = false) {
+  const roomPath = work ? "collab-preview/pohang-yeongdeok-2026-11-work-v1.json" : sharedRoomPath;
   async function existing(operation) {
     try { return await operation; }
     catch (err) {
@@ -117,6 +120,11 @@ export function roomStore({ get, head, put, BlobNotFoundError, BlobPreconditionF
       const current = await readValue(roomPath);
       if (current) return { value: current, etag: metadata?.etag ?? null };
       if (metadata) throw new Error("Room disappeared while reading");
+      if (work) {
+        const baseline = await readValue(sharedRoomPath) ?? migrate(await readValue(oldPath) ?? undefined);
+        baseline.work = { from: baseline.messages.at(-1)?.id ?? 0 };
+        return { value: baseline, etag: null };
+      }
       const legacy = await readValue(oldPath);
       return { value: migrate(legacy ?? undefined), etag: null };
     },
@@ -142,13 +150,20 @@ export default {
         !/^[a-f\d]{64}$/.test(env.POHANG_PREVIEW_AI_SHA256 ?? "")) {
       return json({ error: "포항 채팅 연결을 준비하고 있습니다." }, 503);
     }
-    const store = roomStore(await import("@vercel/blob"));
+    const work = new URL(request.url).searchParams.get("assistant") === "work";
+    const store = roomStore(await import("@vercel/blob"), work);
     const { waitUntil } = await import("@vercel/functions");
     const run = () => respond(store, async (room, message) => {
         const { generate } = await import("../lib/pohang-inference.js");
         return generate(room, message);
       }).catch(err => console.error("pohang wake", err.name));
-    return handlerFor(store, { run, wake: () => waitUntil(run()),
+    let runner = { run, wake: () => waitUntil(run()) };
+    if (work) {
+      const { dispatch, status, needsDispatch } = await import("../lib/pohang-work.js");
+      const enqueue = () => { waitUntil(dispatch(store).catch(err => console.error("pohang event", err.name))); };
+      runner = { run: enqueue, wake: enqueue, shouldWake: needsDispatch, workStatus: status };
+    }
+    return handlerFor(store, { ...runner,
       aiHash: env.POHANG_PREVIEW_AI_SHA256, secret: env.BLOB_READ_WRITE_TOKEN,
       legacy: { owner: env.POHANG_PREVIEW_OWNER_SHA256, partner: env.POHANG_PREVIEW_PARTNER_SHA256 },
       origins: [env.VERCEL_URL, env.VERCEL_BRANCH_URL].filter(Boolean).map(host => "https://" + host)

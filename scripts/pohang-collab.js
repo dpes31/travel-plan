@@ -35,7 +35,8 @@ let timer, seenProposalState = "", historyVersion = 0;
 const proposals = new Map(), knownMessages = new Map();
 
 async function call(action, data) {
-  const res = await fetch("/api/pohang-collab/?action=" + action, {
+  const work = new URLSearchParams(location.search).get("assistant") === "work";
+  const res = await fetch("/api/pohang-collab/?" + (work ? "assistant=work&" : "") + "action=" + action, {
     method: data === undefined ? "GET" : "POST", credentials: "same-origin", cache: "no-store",
     headers: data === undefined ? {} : { "Content-Type": "application/json" },
     body: data === undefined ? undefined : JSON.stringify(data)
@@ -134,6 +135,7 @@ function render(state) {
   for (const p of state.proposals) if (p.source) answered.add(p.source);
   const waiting = msgs.filter(m => !m.kind && m.role !== "ai" && !answered.has(m.id));
   $("room-pending").textContent = waiting.length ? (waiting.every(m => state.failedReplies?.includes(m.id)) ? "AI 답장을 생성하지 못했습니다." : "전송됨 · AI 답장 대기 중") : "";
+  if (state.work && !state.work.subscribed) $("room-pending").textContent = "ChatGPT 연결 대기 · 현재 구독한 대화가 없습니다.";
   if (state.version !== historyVersion) {
     historyVersion = state.version;
     const list = $("history-list"); list.replaceChildren();
